@@ -1,0 +1,6 @@
+power_W,ref_Rth_C_per_W,rise_linear_C,sink_temp_at_25C_C,sink_temp_at_40C_C,rise_low_power_corrected_C,sink_temp_corrected_at_25C_C,basis
+0.5,24.0,12.0,37.0,52.0,17.3,42.3,"REFERENCE PRODUCT rating, not this design; untested"
+1.0,24.0,24.0,49.0,64.0,30.1,55.1,"REFERENCE PRODUCT rating, not this design; untested"
+1.5,24.0,36.0,61.0,76.0,41.7,66.7,"REFERENCE PRODUCT rating, not this design; untested"
+2.0,24.0,48.0,73.0,88.0,52.5,77.5,"REFERENCE PRODUCT rating, not this design; untested"
+3.0,24.0,72.0,97.0,112.0,72.6,97.6,"REFERENCE PRODUCT rating, not this design; untested"

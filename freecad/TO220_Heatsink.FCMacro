@@ -1,0 +1,255 @@
+# -*- coding: utf-8 -*-
+"""TO220_Heatsink.FCMacro - rebuilds the TO-220 heatsink (drawing EIE-HS-001, rev A).
+
+Creates a parametric PartDesign model (FreeCAD 1.1 or a recent 1.x), saves TO220_Heatsink.FCStd next to this
+macro and writes STEP and STL files to ../exports. Units: millimetres.
+Origin: centre of the TO-220 mounting face. X = width, Y = extrusion direction,
+Z = fin direction. PRELIMINARY - not a manufacturing release.
+"""
+import os
+import FreeCAD as App
+import Part
+import Sketcher
+import Mesh
+import MeshPart
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+EXPORTS = os.path.normpath(os.path.join(HERE, "..", "exports"))
+os.makedirs(EXPORTS, exist_ok=True)
+NAME = "TO220_Heatsink"
+
+if NAME in App.listDocuments():
+    App.closeDocument(NAME)
+doc = App.newDocument(NAME)
+
+# ---------------- 1. Parameter spreadsheet ----------------
+params = [  # alias, value, description
+    ("Width", 19.05, "Overall width (X)"),
+    ("Length", 19.05, "Extruded length (Y)"),
+    ("Height", 9.65, "Overall height (Z)"),
+    ("BaseT", 2.5, "Base thickness"),
+    ("FinT", 1.2, "Fin thickness"),
+    ("ChannelW", 8.0, "Central screw channel width"),
+    ("HoleDia", 3.4, "Mounting hole diameter (M3 clearance)"),
+    ("RootR", 0.5, "Fin root radius"),
+    ("TipCh", 0.25, "Fin tip chamfer"),
+    ("HoleCh", 0.2, "Hole deburr chamfer"),
+]
+sheet = doc.addObject("Spreadsheet::Sheet", "Parameters")
+sheet.set("A1", "Parameter"); sheet.set("B1", "Value [mm]"); sheet.set("C1", "Meaning")
+for row, (alias, value, text) in enumerate(params, start=2):
+    sheet.set("A%d" % row, alias)
+    sheet.set("B%d" % row, str(value))
+    sheet.setAlias("B%d" % row, alias)
+    sheet.set("C%d" % row, text)
+row = len(params) + 2
+sheet.set("A%d" % row, "FinGap")
+sheet.set("B%d" % row, "=(Width - ChannelW) / 2 - 2 * FinT")
+sheet.setAlias("B%d" % row, "FinGap")
+sheet.set("C%d" % row, "Fin gap (derived)")
+doc.recompute()
+P = {a: v for a, v, _ in params}
+g = (P["Width"] - P["ChannelW"]) / 2 - 2 * P["FinT"]
+
+# ---------------- 2. Extrusion profile sketch (XZ plane) ----------------
+body = doc.addObject("PartDesign::Body", "Heatsink_Body")
+
+
+def origin_plane(tag):
+    for f in body.Origin.OriginFeatures:
+        if f.Name.startswith(tag):
+            return f
+    raise RuntimeError("origin plane not found: " + tag)
+
+
+def new_sketch(name, plane):
+    s = body.newObject("Sketcher::SketchObject", name)
+    s.AttachmentSupport = [(origin_plane(plane), "")]
+    s.MapMode = "FlatFace"
+    return s
+
+
+# x positions as (expression, value), left to right
+S = "Parameters."
+xl0 = ("-{S}Width / 2", -P["Width"] / 2)
+xl1 = ("-{S}Width / 2 + {S}FinT", -P["Width"] / 2 + P["FinT"])
+xl2 = ("-{S}ChannelW / 2 - {S}FinT", -P["ChannelW"] / 2 - P["FinT"])
+xl3 = ("-{S}ChannelW / 2", -P["ChannelW"] / 2)
+xr3 = ("{S}ChannelW / 2", P["ChannelW"] / 2)
+xr2 = ("{S}ChannelW / 2 + {S}FinT", P["ChannelW"] / 2 + P["FinT"])
+xr1 = ("{S}Width / 2 - {S}FinT", P["Width"] / 2 - P["FinT"])
+xr0 = ("{S}Width / 2", P["Width"] / 2)
+z0 = (None, 0.0)
+zb = ("{S}BaseT", P["BaseT"])
+zt = ("{S}Height", P["Height"])
+
+verts = [(xl0, z0), (xr0, z0), (xr0, zt), (xr1, zt), (xr1, zb), (xr2, zb),
+         (xr2, zt), (xr3, zt), (xr3, zb), (xl3, zb), (xl3, zt), (xl2, zt),
+         (xl2, zb), (xl1, zb), (xl1, zt), (xl0, zt)]
+n = len(verts)
+base_z = P["BaseT"]
+top_z = P["Height"]
+
+
+def shift(coord, sign, alias):
+    """Offset an (expression, value) coordinate by +/- a parameter."""
+    if not sign:
+        return coord
+    op = "+" if sign > 0 else "-"
+    return ("%s %s {S}%s" % (coord[0], op, alias), coord[1] + sign * P[alias])
+
+
+def unit(a, b):
+    dx, dz = b[0][1] - a[0][1], b[1][1] - a[1][1]
+    return ((dx > 1e-9) - (dx < -1e-9), (dz > 1e-9) - (dz < -1e-9))
+
+
+# Each sharp corner becomes: nothing (mounting face), a root radius (z = BaseT)
+# or a 45 degree tip chamfer (z = Height). They live in the sketch so that no
+# feature depends on edge numbers, and parameter edits cannot break references.
+corners = []
+for i in range(n):
+    p, prev, nxt = verts[i], verts[i - 1], verts[(i + 1) % n]
+    d_in, d_out = unit(prev, p), unit(p, nxt)
+    if p[1][1] == 0.0:
+        corners.append((None, p, p, None))
+        continue
+    kind, alias = ("arc", "RootR") if p[1][1] == base_z else ("chamfer", "TipCh")
+    start = (shift(p[0], -d_in[0], alias), shift(p[1], -d_in[1], alias))
+    end = (shift(p[0], d_out[0], alias), shift(p[1], d_out[1], alias))
+    centre = None
+    if kind == "arc":
+        centre = (p[0][1] + (d_out[0] - d_in[0]) * P[alias],
+                  p[1][1] + (d_out[1] - d_in[1]) * P[alias])
+    corners.append((kind, start, end, centre))
+
+
+def vec(pt):
+    return App.Vector(pt[0][1], pt[1][1], 0)
+
+
+# chain of segments in drawing order: (type, start point, end point, arc centre)
+chain = []
+for i in range(n):
+    kind, start, end, centre = corners[i]
+    if kind:
+        chain.append((kind, start, end, centre))
+    chain.append(("edge", end, corners[(i + 1) % n][1], None))
+
+profile = new_sketch("Sketch_ExtrusionProfile", "XZ_Plane")
+ends = []   # per geometry: (position id at chain start, position id at chain end)
+for kind, a, b, centre in chain:
+    if kind == "arc":
+        c = App.Vector(centre[0], centre[1], 0)
+        corner = vec(a) + vec(b) - c
+        mid = c + (corner - c).normalize() * P["RootR"]
+        gid = profile.addGeometry(Part.ArcOfCircle(vec(a), mid, vec(b)), False)
+        forward = (profile.getPoint(gid, 1) - vec(a)).Length < 1e-6
+        ends.append((1, 2) if forward else (2, 1))
+    else:
+        profile.addGeometry(Part.LineSegment(vec(a), vec(b)), False)
+        ends.append((1, 2))
+
+m = len(chain)
+for i in range(m):
+    j = (i + 1) % m
+    profile.addConstraint(Sketcher.Constraint("Coincident", i, ends[i][1], j, ends[j][0]))
+
+
+def dimension(kind, gid, pos, coord, name):
+    cid = profile.addConstraint(Sketcher.Constraint(kind, -1, 1, gid, pos, coord[1]))
+    profile.renameConstraint(cid, name)
+    profile.setExpression("Constraints." + name, coord[0].format(S=S))
+
+
+arcs = 0
+for i, (kind, a, b, centre) in enumerate(chain):
+    # every junction is located once, at the start of its segment
+    dimension("DistanceX", i, ends[i][0], a[0], "X_%02d" % i)
+    if a[1][0] is None:
+        profile.addConstraint(Sketcher.Constraint("PointOnObject", i, ends[i][0], -1))
+    else:
+        dimension("DistanceY", i, ends[i][0], a[1], "Z_%02d" % i)
+    if kind == "arc":
+        arcs += 1
+        cid = profile.addConstraint(Sketcher.Constraint("Radius", i, P["RootR"]))
+        profile.renameConstraint(cid, "R_%02d" % i)
+        profile.setExpression("Constraints.R_%02d" % i, "Parameters.RootR")
+doc.recompute()
+assert arcs == 6
+
+# ---------------- 3. Pad ----------------
+pad = body.newObject("PartDesign::Pad", "Pad_ExtrudedProfile")
+pad.Profile = profile
+pad.setExpression("Length", "Parameters.Length")
+# Sketch sits at Y = -Length/2 and is padded towards +Y: part centred on origin.
+profile.setExpression(".AttachmentOffset.Base.z", "Parameters.Length / 2")
+pad.Reversed = True
+profile.Visibility = False
+doc.recompute()
+
+# ---------------- 4. Mounting hole and deburr ----------------
+hs = new_sketch("Sketch_MountingHole", "XY_Plane")
+hs.addGeometry(Part.Circle(App.Vector(0, 0, 0), App.Vector(0, 0, 1), P["HoleDia"] / 2), False)
+hs.addConstraint(Sketcher.Constraint("Coincident", 0, 3, -1, 1))
+c = hs.addConstraint(Sketcher.Constraint("Diameter", 0, P["HoleDia"]))
+hs.renameConstraint(c, "HoleDia")
+hs.setExpression("Constraints.HoleDia", "Parameters.HoleDia")
+doc.recompute()
+
+hole = body.newObject("PartDesign::Pocket", "Pocket_MountingHole")
+hole.Profile = hs
+hole.Type = "ThroughAll"
+hole.Reversed = True          # cut towards +Z, through the base
+pad.Visibility = False
+hs.Visibility = False
+doc.recompute()
+
+
+
+def deburr_cone(name, r1, r2, z_value, z_expr):
+    cone = body.newObject("PartDesign::SubtractiveCone", name)
+    cone.Radius1, cone.Radius2, cone.Height = r1[0], r2[0], P["HoleCh"]
+    cone.setExpression("Radius1", r1[1])
+    cone.setExpression("Radius2", r2[1])
+    cone.setExpression("Height", "Parameters.HoleCh")
+    cone.Placement.Base.z = z_value
+    if z_expr:
+        cone.setExpression(".Placement.Base.z", z_expr)
+    doc.recompute()
+    return cone
+
+
+wide = (P["HoleDia"] / 2 + P["HoleCh"], "Parameters.HoleDia / 2 + Parameters.HoleCh")
+narrow = (P["HoleDia"] / 2, "Parameters.HoleDia / 2")
+first = deburr_cone("Deburr_MountingFace", wide, narrow, 0.0, None)
+hole.Visibility = False
+deburr = deburr_cone("Deburr_FinSide", narrow, wide, P["BaseT"] - P["HoleCh"],
+                     "Parameters.BaseT - Parameters.HoleCh")
+first.Visibility = False
+doc.recompute()
+
+# ---------------- 5. Checks ----------------
+shape = body.Shape
+bb = shape.BoundBox
+assert shape.isValid() and len(shape.Solids) == 1, "model is not a single valid solid"
+assert abs(bb.XLength - P["Width"]) < 1e-3 and abs(bb.YLength - P["Length"]) < 1e-3
+assert abs(bb.ZLength - P["Height"]) < 1e-3 and abs(bb.ZMin) < 1e-6
+
+body.Label = "TO220_Heatsink"
+if App.GuiUp:
+    import FreeCADGui as Gui
+    body.ViewObject.ShapeColor = (0.16, 0.16, 0.18)   # black anodise appearance
+    deburr.ViewObject.ShapeColor = (0.16, 0.16, 0.18)
+    Gui.ActiveDocument.ActiveView.viewIsometric()
+    Gui.SendMsgToActiveView("ViewFit")
+
+# ---------------- 6. Save and export ----------------
+doc.saveAs(os.path.join(HERE, NAME + ".FCStd"))
+Part.export([body], os.path.join(EXPORTS, NAME + ".step"))
+mesh = MeshPart.meshFromShape(Shape=shape, LinearDeflection=0.005,
+                              AngularDeflection=0.1, Relative=False)
+mesh.write(os.path.join(EXPORTS, NAME + ".stl"))
+msg = ("Built %s: %.3f x %.3f x %.3f mm, volume %.1f mm3, area %.1f mm2, gap %.3f mm\n"
+       % (NAME, bb.XLength, bb.YLength, bb.ZLength, shape.Volume, shape.Area, g))
+App.Console.PrintMessage(msg)
